@@ -1,11 +1,12 @@
 TARGET   = baremetal-loader
-TARGET_OBJS  = main.o resume.o
+TARGET_OBJS  = main.o resume.o android.o
 BOOTSTRAP_OBJS = payload_bootstrap.o
 
 COMMON_LIBS = -ltaihenForKernel_stub -lSceSysclibForDriver_stub -lSceSysmemForDriver_stub \
 	-lSceThreadmgrForDriver_stub -lSceCpuForDriver_stub -lScePervasiveForDriver_stub \
 	-lSceSysconForDriver_stub -lScePowerForDriver_stub -lSceIofilemgrForDriver_stub \
-	-lSceSysrootForKernel_stub
+	-lSceSysrootForKernel_stub -lSceDebugForDriver_stub -lSceI2cForDriver_stub \
+	-lSceSblFwLoaderForDriver_stub
 
 LIBS = $(COMMON_LIBS) -lSceSysmemForKernel_stub -lSceCpuForKernel_stub -lSceUartForKernel_stub
 LIBS_363 = $(COMMON_LIBS) -lSceSysmemForKernel_363_stub -lSceCpuForKernel_363_stub -lSceUartForKernel_363_stub

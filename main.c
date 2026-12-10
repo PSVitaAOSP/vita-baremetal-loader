@@ -1,6 +1,8 @@
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <psp2kern/kernel/cpu.h>
+#include <psp2kern/kernel/debug.h>
 #include <psp2kern/kernel/modulemgr.h>
 #include <psp2kern/kernel/threadmgr.h>
 #include <psp2kern/kernel/sysmem.h>
@@ -13,12 +15,16 @@
 #include <psp2kern/kernel/uart.h>
 #include <taihen.h>
 #include "config.h"
+#include "android.h"
+
+/* UART1: a DevKit's CP relays it to its USB console; UART0 reaches no host there. */
+#define LOADER_UART 1
 
 #define LOG(s, ...) \
 	do { \
 		char _buffer[256]; \
 		snprintf(_buffer, sizeof(_buffer), s, ##__VA_ARGS__); \
-		uart0_print(_buffer); \
+		uart_print(_buffer); \
 	} while (0)
 
 void _start() __attribute__ ((weak, alias ("module_start")));
@@ -53,8 +59,9 @@ extern void resume_function(void);
 static unsigned int *get_lvl1_page_table_va(void);
 static int find_paddr(uint32_t paddr, const void *vaddr_start, unsigned int range, void **found_vaddr);
 static int alloc_phycont(unsigned int size, unsigned int alignment,  SceUID *uid, void **addr);
-static int load_file_phycont(const char *path, SceUID *uid, void **addr, unsigned int *size);
-static void uart0_print(const char *str);
+static int load_file_phycont(const char *path, unsigned int reserve, SceUID *uid, void **addr,
+			     unsigned int *size);
+static void uart_print(const char *str);
 
 static tai_hook_ref_t SceSyscon_ksceSysconResetDevice_ref;
 static SceUID SceSyscon_ksceSysconResetDevice_hook_uid = -1;
@@ -106,6 +113,50 @@ static void setup_payload(void)
 	LOG("Level 1 page table virtual address: %p\n", lvl1_pt_va);
 }
 
+static void *hook_next(tai_hook_ref_t reference)
+{
+	struct _tai_hook_user *current = (void *)reference;
+	struct _tai_hook_user *next = (void *)current->next;
+
+	if (next)
+		return next->func;
+	return current->old;
+}
+
+/*
+ * A DevKit whose CP board has a USB host attached (the mini-USB cable in and the
+ * PC's driver bound) never finishes the standby: the CP told both DECI managers
+ * that a host is connected, and on suspend they wait for that host to confirm a
+ * temporary disconnect, which only Target Manager sends. DfMgr refuses sysevent
+ * 0x402 with 0x80010010 unless ksceSysrootUseExternalStorage() (ScePower then
+ * retries forever), and SDfMgr's suspend callback polls SDIO until the host
+ * disconnects unless ksceSysrootIsManufacturingMode(), when it disconnects
+ * itself. Answering 1 to those two imports, in those two modules
+ * only, takes the no-host paths. Their other uses are the busy-process refusal
+ * and the resume callbacks, which our payload replaces. The modules exist only
+ * on DevKit/TestKit firmware, so a failed hook is not an error.
+ * NIDs from the 3.65 modules' import tables.
+ */
+static tai_hook_ref_t deci_dfmgr_ref, deci_sdfmgr_ref;
+static SceUID deci_dfmgr_hook_uid = -1, deci_sdfmgr_hook_uid = -1;
+
+static int deci_answer_yes(void)
+{
+	return 1;
+}
+
+static void deci_hooks_install(void)
+{
+	deci_dfmgr_hook_uid = taiHookFunctionImportForKernel(KERNEL_PID, &deci_dfmgr_ref,
+		"SceDeci4pDfMgr", 0x2ED7F97A /* SceSysrootForDriver */,
+		0x55392965 /* ksceSysrootUseExternalStorage */, deci_answer_yes);
+	deci_sdfmgr_hook_uid = taiHookFunctionImportForKernel(KERNEL_PID, &deci_sdfmgr_ref,
+		"SceDeci4pSDfMgr", 0x3691DA45 /* SceSysrootForKernel */,
+		0x55392965 /* ksceSysrootIsManufacturingMode */, deci_answer_yes);
+	ksceKernelPrintf("[baremetal-loader] DECI host hooks dfmgr=0x%08X sdfmgr=0x%08X\n",
+		deci_dfmgr_hook_uid, deci_sdfmgr_hook_uid);
+}
+
 static int ksceSysconResetDevice_hook_func(int type, int mode)
 {
 	LOG("ksceSysconResetDevice(0x%08X, 0x%08X)\n", type, mode);
@@ -115,6 +166,7 @@ static int ksceSysconResetDevice_hook_func(int type, int mode)
 	 * setup the payload and trigger a soft reset.
 	 */
 	if (type == SCE_SYSCON_RESET_TYPE_POWEROFF) {
+		ksceKernelPrintf("[baremetal-loader] intercepted poweroff reset mode=0x%08X\n", mode);
 		setup_payload();
 		type = SCE_SYSCON_RESET_TYPE_SOFT_RESET;
 	}
@@ -125,7 +177,8 @@ static int ksceSysconResetDevice_hook_func(int type, int mode)
 	ksceKernelL1DcacheCleanInvalidateAll();
 	ksceKernelL1IcacheInvalidateEntireAllCore();
 
-	return TAI_CONTINUE(int, SceSyscon_ksceSysconResetDevice_ref, type, mode);
+	return ((int (*)(int, int))hook_next(SceSyscon_ksceSysconResetDevice_ref))
+		(type, mode);
 }
 
 static int ksceSysconSendCommand_hook_func(int cmd, void *buffer, unsigned int size)
@@ -135,10 +188,14 @@ static int ksceSysconSendCommand_hook_func(int cmd, void *buffer, unsigned int s
 	/*
 	 * Change the resume context to ours.
 	 */
-	if (cmd == SCE_SYSCON_CMD_RESET_DEVICE && size == 4)
+	if (cmd == SCE_SYSCON_CMD_RESET_DEVICE && size == 4) {
+		ksceKernelPrintf("[baremetal-loader] injecting resume context pa=0x%08X\n",
+			(unsigned int)resume_ctx_paddr);
 		buffer = &resume_ctx_paddr;
+	}
 
-	return TAI_CONTINUE(int, SceSyscon_ksceSysconSendCommand_ref, cmd, buffer, size);
+	return ((int (*)(int, void *, unsigned int))
+		hook_next(SceSyscon_ksceSysconSendCommand_ref))(cmd, buffer, size);
 }
 
 static int kscePervasiveUartResetEnable_hook_func(int uart_bus)
@@ -160,29 +217,129 @@ static void *ScePervasiveForDriver_81A155F1_hook_func(void)
 	return tmp;
 }
 
-int module_start(SceSize argc, const void *args)
+/*
+ * module_start is entered on the kernel stack of the caller's system call,
+ * 4 KiB. SceIofilemgr runs a read on a spare stack when under 0x2000 bytes
+ * are left and frees or allocates that one on the caller's, where it needs
+ * about 0x550 bytes at the ksceIo call: the card reads under
+ * android_handoff() had 0x334 (a kernel data abort below the stack, DevKit).
+ */
+#define LOADER_STACK 0x8000
+
+struct start_args {
+	SceSize argc;
+	const void *args;
+};
+
+struct handoff_job {
+	const char *dir;
+	struct vita_handoff *h;
+	int ret;
+};
+
+static int handoff_thread(SceSize args, void *argp)
 {
+	struct handoff_job *job = *(struct handoff_job **)argp;
+
+	(void)args;
+	job->ret = android_handoff(job->dir, job->h, VITA_HANDOFF_FIRMWARE_OFFSET);
+	if (job->ret == 0)
+		job->ret = android_firmware(job->dir, job->h);
+	return 0;
+}
+
+/*
+ * The handoff opens the card's raw device and ux0: files as the kernel process: the
+ * caller's process may not open sdstor0: (a process that a boot script spawns before
+ * the shell gets 0x80010002 on retail 3.60, a kernel thread the device).
+ */
+static int run_handoff(const char *dir, struct vita_handoff *h)
+{
+	struct handoff_job job = { dir, h, -1 }, *jp = &job;
+	SceUID th = ksceKernelCreateThread("android_handoff", handoff_thread, 0x10000100,
+					   LOADER_STACK, 0, 0, NULL);
+	int ret;
+
+	if (th < 0) {
+		LOG("Android: cannot create the handoff thread: 0x%08X\n", th);
+		return -1;
+	}
+	ret = ksceKernelStartThread(th, sizeof(jp), &jp);
+	if (ret >= 0)
+		ret = ksceKernelWaitThreadEnd(th, NULL, NULL);
+	ksceKernelDeleteThread(th);
+	if (ret < 0) {
+		LOG("Android: handoff thread: 0x%08X\n", ret);
+		return -1;
+	}
+	return job.ret;
+}
+
+static int loader_start(void *start_args)
+{
+	SceSize argc = ((struct start_args *)start_args)->argc;
+	const void *args = ((struct start_args *)start_args)->args;
 	int ret;
 	SceUID payload_uid;
 	SceUID kbl_param_uid;
 	void *payload_vaddr;
 	void *kbl_param_vaddr;
 	SceKblParam *kbl_param;
+	char payload_path[256];
+	char android_dir[128] = "";
 
-	kscePervasiveUartClockEnable(0);
-	kscePervasiveUartResetDisable(0);
+	kscePervasiveUartClockEnable(LOADER_UART);
+	kscePervasiveUartResetDisable(LOADER_UART);
 
-	ksceUartInit(0);
+	ksceUartInit(LOADER_UART);
 
 	LOG("Baremetal loader by xerpi\n");
+	LOG("Stack: 0x%X bytes below 0x%08X\n", LOADER_STACK, (unsigned int)&ret);
 
 	/*
-	 * Load the baremetal payload to physically contiguous memory.
+	 * The module argument overrides PAYLOAD_PATH (tai_boot's eboot passes
+	 * its own payload.bin): "payload\0" or, for Android, "payload\0dir\0"
+	 * with dir the ux0 directory holding emmc.img and sdcard.
 	 */
-	ret = load_file_phycont(PAYLOAD_PATH, &payload_uid, &payload_vaddr, &payload_size);
+	strcpy(payload_path, PAYLOAD_PATH);
+	if (argc > 1 && ((const char *)args)[argc - 1] == '\0') {
+		const char *a = args;
+		unsigned int len = strlen(a) + 1;
+
+		if (len <= sizeof(payload_path))
+			memcpy(payload_path, a, len);
+		if (len < argc && argc - len <= sizeof(android_dir))
+			memcpy(android_dir, a + len, argc - len);
+	}
+
+	/*
+	 * Load the baremetal payload to physically contiguous memory. Android
+	 * mode appends the handoff (handoff.h) at VITA_HANDOFF_OFFSET, Sony's firmware
+	 * after it.
+	 */
+	ret = load_file_phycont(payload_path, android_dir[0] ? VITA_HANDOFF_OFFSET +
+				VITA_HANDOFF_FIRMWARE_OFFSET + android_firmware_space() : 0,
+				&payload_uid, &payload_vaddr, &payload_size);
 	if (ret < 0) {
-		LOG("Error loading " PAYLOAD_PATH ": 0x%08X\n", ret);
+		LOG("Error loading %s: 0x%08X\n", payload_path, ret);
 		return SCE_KERNEL_START_FAILED;
+	}
+	LOG("Payload: %s\n", payload_path);
+
+	if (android_dir[0]) {
+		struct vita_handoff *h = payload_vaddr + VITA_HANDOFF_OFFSET;
+
+		if (payload_size > VITA_HANDOFF_OFFSET) {
+			LOG("Payload is larger than 0x%X bytes\n", VITA_HANDOFF_OFFSET);
+			ksceKernelFreeMemBlock(payload_uid);
+			return SCE_KERNEL_START_FAILED;
+		}
+		if (run_handoff(android_dir, h) < 0) {
+			ksceKernelFreeMemBlock(payload_uid);
+			return SCE_KERNEL_START_FAILED;
+		}
+		payload_size = ALIGN(VITA_HANDOFF_OFFSET + h->size, 4);
+		ksceKernelDcacheCleanRange(payload_vaddr, ALIGN(payload_size, 4096));
 	}
 
 	ksceKernelGetPaddr(payload_vaddr, &payload_load_paddr);
@@ -231,16 +388,58 @@ int module_start(SceSize argc, const void *args)
 		&SceLowio_ScePervasiveForDriver_81A155F1_ref, "SceLowio", 0xE692C727,
 		0x81A155F1, ScePervasiveForDriver_81A155F1_hook_func);
 
+	ksceKernelPrintf("[baremetal-loader] hook uids reset=0x%08X command=0x%08X "
+		"uart=0x%08X misc=0x%08X\n",
+		SceSyscon_ksceSysconResetDevice_hook_uid,
+		SceSyscon_ksceSysconSendCommand_hook_uid,
+		SceLowio_kscePervasiveUartResetEnable_hook_uid,
+		SceLowio_ScePervasiveForDriver_81A155F1_hook_uid);
+
+	if (SceSyscon_ksceSysconResetDevice_hook_uid < 0 ||
+		SceSyscon_ksceSysconSendCommand_hook_uid < 0 ||
+		SceLowio_kscePervasiveUartResetEnable_hook_uid < 0 ||
+		SceLowio_ScePervasiveForDriver_81A155F1_hook_uid < 0) {
+		ksceKernelPrintf("[baremetal-loader] refusing standby: required hook failed\n");
+		if (SceLowio_ScePervasiveForDriver_81A155F1_hook_uid >= 0)
+			taiHookReleaseForKernel(SceLowio_ScePervasiveForDriver_81A155F1_hook_uid,
+				SceLowio_ScePervasiveForDriver_81A155F1_ref);
+		if (SceLowio_kscePervasiveUartResetEnable_hook_uid >= 0)
+			taiHookReleaseForKernel(SceLowio_kscePervasiveUartResetEnable_hook_uid,
+				SceLowio_kscePervasiveUartResetEnable_ref);
+		if (SceSyscon_ksceSysconSendCommand_hook_uid >= 0)
+			taiHookReleaseForKernel(SceSyscon_ksceSysconSendCommand_hook_uid,
+				SceSyscon_ksceSysconSendCommand_ref);
+		if (SceSyscon_ksceSysconResetDevice_hook_uid >= 0)
+			taiHookReleaseForKernel(SceSyscon_ksceSysconResetDevice_hook_uid,
+				SceSyscon_ksceSysconResetDevice_ref);
+		ksceKernelFreeMemBlock(kbl_param_uid);
+		ksceKernelFreeMemBlock(payload_uid);
+		return SCE_KERNEL_START_FAILED;
+	}
+
 	LOG("Hooks installed.\n");
+	deci_hooks_install();
 
 	ksceKernelGetPaddr(&resume_ctx, &resume_ctx_paddr);
 	LOG("Resume context pa: 0x%08X\n", resume_ctx_paddr);
 
 	LOG("Requesting standby...\n");
-
-	kscePowerRequestStandby();
+	ret = kscePowerRequestStandby();
+	ksceKernelPrintf("[baremetal-loader] standby request returned 0x%08X\n", ret);
 
 	return SCE_KERNEL_START_SUCCESS;
+}
+
+int module_start(SceSize argc, const void *args)
+{
+	struct start_args a = { argc, args };
+	int ret = ksceKernelRunWithStack(LOADER_STACK, loader_start, &a);
+
+	if (ret < 0) {
+		ksceKernelPrintf("[baremetal-loader] no stack to run on: 0x%08X\n", ret);
+		return SCE_KERNEL_START_FAILED;
+	}
+	return ret;
 }
 
 int module_stop(SceSize argc, const void *args)
@@ -325,7 +524,9 @@ int alloc_phycont(unsigned int size, unsigned int alignment, SceUID *uid, void *
 	return 0;
 }
 
-int load_file_phycont(const char *path, SceUID *uid, void **addr, unsigned int *size)
+/* reserve: bytes to allocate at least, zeroed past the file */
+int load_file_phycont(const char *path, unsigned int reserve, SceUID *uid, void **addr,
+		      unsigned int *size)
 {
 	int ret;
 	SceUID fd;
@@ -339,13 +540,14 @@ int load_file_phycont(const char *path, SceUID *uid, void **addr, unsigned int *
 		return fd;
 
 	file_size = ksceIoLseek(fd, 0, SCE_SEEK_END);
-	aligned_size = ALIGN(file_size, 4096);
+	aligned_size = ALIGN(file_size > reserve ? file_size : reserve, 4096);
 
 	ret = alloc_phycont(aligned_size, 4096, &mem_uid, &mem_addr);
 	if (ret < 0) {
 		ksceIoClose(fd);
 		return ret;
 	}
+	memset(mem_addr, 0, aligned_size);
 
 	ksceIoLseek(fd, 0, SCE_SEEK_SET);
 	ksceIoRead(fd, mem_addr, file_size);
@@ -365,12 +567,23 @@ int load_file_phycont(const char *path, SceUID *uid, void **addr, unsigned int *
 	return 0;
 }
 
-static void uart0_print(const char *str)
+void loader_log(const char *fmt, ...)
+{
+	char buffer[256];
+	va_list ap;
+
+	va_start(ap, fmt);
+	vsnprintf(buffer, sizeof(buffer), fmt, ap);
+	va_end(ap);
+	uart_print(buffer);
+}
+
+static void uart_print(const char *str)
 {
 	while (*str) {
-		ksceUartWrite(0, *str);
+		ksceUartWrite(LOADER_UART, *str);
 		if (*str == '\n')
-			ksceUartWrite(0, '\r');
+			ksceUartWrite(LOADER_UART, '\r');
 		str++;
 	}
 }

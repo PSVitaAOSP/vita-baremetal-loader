@@ -1,0 +1,7 @@
+*.o
+*.elf
+*.velf
+*.skprx
+payload_bootstrap.bin
+*.d
+build/

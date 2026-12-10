@@ -1,37 +1,24 @@
-# PSVita bare-metal loader
+# vita-baremetal-loader (PSVitaAOSP)
 
-## What's this?
+Fork of xerpi's [vita-baremetal-loader](https://github.com/xerpi/vita-baremetal-loader) with Android handoff support (`android.c` / `handoff.h`) and a VPK wrapper (`vpk/`, title ID `BMLD00001`).
 
-This is a kernel plugin that lets you run bare-metal (i.e. without an OS beneath) payloads in ARMv7 non-secure System mode.
+Both firmware 3.60 (`baremetal-loader.skprx`) and 3.63+ (`baremetal-loader_363.skprx`) kernel modules are packaged into the VPK; the launcher selects the matching module at runtime.
 
-## How does it work?
+In Android mode (`-DBAREMETAL_ANDROID_DIR=ux0:data/android`), the loader resolves the extents of `emmc.img` (or `emmc.parts`, raw or Android sparse images) and `sdcard` on the card holding `ux0:` (Sony Memory Card or SD2Vita), reads Sony's wireless/media firmware blobs and optional `cmdline.txt`, and hands them to the bare-metal payload (`vita-android-bootloader.bin`) before resuming into bare metal.
 
-At first, the plugin allocates a physically contiguous buffer where it loads the payload (`PAYLOAD_PATH` in `config.h`).
-Then it triggers a power standby request and when PSVita OS is about to send the [Syscon](https://wiki.henkaku.xyz/vita/Syscon)
-command to actually perform the standby, it changes the request type into a soft-reset and the resume routine address to a custom one (`resume.S`).
+## Building
 
-Once the PSVita wakes from the soft-reset, the custom resume routine identity maps the scratchpad (address [0x1F000000](https://wiki.henkaku.xyz/vita/Physical_Memory)) using a 1MiB section.
-Then the payload bootstrap code (`payload_bootstrap.S`) is copied to the scratchpad and a jump is done to that location afterwards (passing some parameters such the payload physical address).
+Requires [VitaSDK](https://vitasdk.org/) (`arm-vita-eabi-gcc`, `vita-elf-create`, `vita-make-fself`, `cmake`).
 
-Since the payload bootstrap code is now in an identity-mapped location, it can proceed to disable the MMU and copy the payload from the previously allocated physically contiguous buffer to its destination address
-(`PAYLOAD_PADDR` in `config.h`), to finally jump to it.
+```bash
+# 1. Build the 3.60 and 3.63+ kernel loader modules
+make all
 
-## Instructions
+# 2. Build the BMLD00001 VPK with the Android bootloader payload
+cmake -S vpk -B build \
+  -DBAREMETAL_PAYLOAD=/path/to/vita-android-bootloader.bin \
+  -DBAREMETAL_ANDROID_DIR=ux0:data/android
+cmake --build build
+```
 
-**Compilation**:
-
-* [vitasdk](https://vitasdk.org/) is needed.
-
-**Installation**:
-
-1. Copy your payload to your PSVita (default path is `ux0:/baremetal/payload.bin`)
-2. Copy `baremetal-loader.skprx` to your PSVita (or `baremetal-loader_363.skprx` if your FW is ≥ 3.63)
-3. Load the plugin
-
-## Example bare-metal payload
-
-Check [vita-baremetal-sample](https://github.com/xerpi/vita-baremetal-sample) as sample payload to be loaded with this plugin.
-
-## Credits
-
-Thanks to everybody who contributes to [wiki.henkaku.xyz](https://wiki.henkaku.xyz/) and helps reverse engineering the PSVita OS.
+This produces `build/bmboot.vpk`. Install it via VitaShell on a HENkaku/Enso Vita and launch **Bare-metal Boot** from LiveArea.

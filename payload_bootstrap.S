@@ -44,11 +44,21 @@ _start:
 	mcr p15, 0, r0, c8, c7, 0 @ TLBIALL (Unified TLB Invalidate All)
 	isb
 
+	@ Every core has cleaned its L1 and turned its caches off
+	ldr r0, =sync_point_3
+	bl cpus_sync
+
 	@ Get CPU ID
 	mrc p15, 0, r0, c0, c0, 5
 	and r0, #0xF
 	cmp r0, #0
 	bne cpu1_3_cont
+
+	@ The PL310 L2 stays enabled: the payload and Linux find it on and
+	@ leave it alone, so the Vita OS's dirty lines would be written back
+	@ over their memory whenever they are evicted.  Write them back now,
+	@ before the payload is copied, and drop every line.
+	bl l2_clean_inv_all
 
 	@ Copy the payload to its destination address
 	mov r0, r9
@@ -75,6 +85,26 @@ dcache_clean_inv_all:
 	adds r0, #0x20
 	lsrs r1, r0, #0xD
 	beq 1b
+	dsb
+	bx lr
+
+@ PL310 Clean and Invalidate by Way (all 16 ways), then Cache Sync
+@ Uses: r0, r1
+	.set L2C_BASE, 0x1A002000
+l2_clean_inv_all:
+	ldr r0, =L2C_BASE
+	ldr r1, =0xFFFF
+	str r1, [r0, #0x7FC]
+1:
+	ldr r1, [r0, #0x7FC]
+	lsls r1, r1, #16
+	bne 1b
+	mov r1, #0
+	str r1, [r0, #0x730]
+1:
+	ldr r1, [r0, #0x730]
+	tst r1, #1
+	bne 1b
 	dsb
 	bx lr
 
@@ -129,3 +159,4 @@ memcpy:
 	.data
 sync_point_1: .word 0
 sync_point_2: .word 0
+sync_point_3: .word 0
