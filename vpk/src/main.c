@@ -24,10 +24,12 @@
 #include <string.h>
 
 #include <psp2/kernel/clib.h>
+#include <psp2/kernel/error.h>
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/modulemgr.h>
+#include <psp2/vshbridge.h>
 #include <taihen.h>
 
 #if defined(APP_DIR)
@@ -128,7 +130,7 @@ int main(void)
 {
     /* The loader linked against the booted firmware's kernel library NIDs: 3.63 renamed some. */
     SceKernelSystemSwVersion fw = { .size = sizeof(fw) };
-    const char *loader;
+    const char *loader, *fallback;
     SceUID module;
 
 #ifdef RESULTS_SIZE
@@ -159,18 +161,35 @@ int main(void)
     }
 #endif
 
-    module = sceKernelGetSystemSwVersion(&fw);
+    /* Prefer the real (unspoofed) firmware version so HENkaku version spoofing
+     * (e.g. 3.60 spoofed to 3.74) does not pick the wrong kernel NID table. */
+    module = _vshSblGetSystemSwVersion(&fw);
+    if (module < 0)
+        module = sceKernelGetSystemSwVersion(&fw);
     if (module < 0) {
         sceClibPrintf("[bmboot] firmware version: 0x%08X\n", (unsigned)module);
         sceKernelExitProcess(0);
         return 0;
     }
-    loader = fw.version >= 0x03630000 ? APP_DIR "baremetal-loader_363.skprx"
-                                       : APP_DIR "baremetal-loader.skprx";
+    if (fw.version >= 0x03630000) {
+        loader = APP_DIR "baremetal-loader_363.skprx";
+        fallback = APP_DIR "baremetal-loader.skprx";
+    } else {
+        loader = APP_DIR "baremetal-loader.skprx";
+        fallback = APP_DIR "baremetal-loader_363.skprx";
+    }
 
     /* A loader that refuses to boot returns START_FAILED; the reason is in its log. */
     module = taiLoadStartKernelModule(loader, sizeof(LOADER_ARGS), LOADER_ARGS, 0);
     sceClibPrintf("[bmboot] %s: 0x%08X\n", loader, (unsigned)module);
+    if (module == (SceUID)SCE_KERNEL_ERROR_MODULEMGR_NO_LIB ||
+        module == (SceUID)SCE_KERNEL_ERROR_MODULEMGR_NO_FUNC_NID ||
+        module == (SceUID)SCE_KERNEL_ERROR_MODULEMGR_NO_VAR_NID ||
+        module == (SceUID)SCE_KERNEL_ERROR_MODULEMGR_ELINK ||
+        module == (SceUID)SCE_KERNEL_ERROR_LIBRARYDB_NO_LIB) {
+        module = taiLoadStartKernelModule(fallback, sizeof(LOADER_ARGS), LOADER_ARGS, 0);
+        sceClibPrintf("[bmboot] %s: 0x%08X\n", fallback, (unsigned)module);
+    }
     /* On success the console is on its way into standby and the payload. */
     sceKernelExitProcess(0);
     return 0;

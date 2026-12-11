@@ -63,7 +63,7 @@ if(BAREMETAL_RESULTS_SIZE)
 endif()
 target_compile_options(bmboot PRIVATE -Wall -Wextra -Werror -O2 -std=gnu11)
 target_link_libraries(bmboot SceLibKernel_stub SceKernelModulemgr_stub SceProcessmgr_stub
-  SceIofilemgr_stub taihen_stub)
+  SceIofilemgr_stub SceVshBridge_stub taihen_stub)
 
 set(VITA_MAKE_FSELF_FLAGS "${VITA_MAKE_FSELF_FLAGS} -a 0x2808000000000000")
 vita_create_self(eboot.bin bmboot UNSAFE)
